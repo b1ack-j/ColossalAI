@@ -50,7 +50,18 @@ def check_linear_1d_col(lazy_init: bool, seq_parallel_mode: bool, overlap: bool)
     x_for_shard.requires_grad_(True)
 
     out = linear(x_for_unshard)
-    gather_out = linear_col(x_for_shard)
+    # The gathered input must go through saved-tensor hooks so checkpointing
+    # can release it during the forward pass.
+    saved_shapes = []
+
+    def pack(tensor):
+        saved_shapes.append(tensor.shape)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        gather_out = linear_col(x_for_shard)
+    if seq_parallel_mode is not None:
+        assert x.shape in saved_shapes
     assert_close(out, gather_out)
 
     # check backward correctness

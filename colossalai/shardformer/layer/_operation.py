@@ -538,7 +538,7 @@ class _LinearWithGatherForwardReduceScatterBackward(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, input_, weight, bias, process_group, async_grad_reduce_scatter, dim, ring=False, use_zbv=False):
-        ctx.save_for_backward(input_, weight, bias)
+        ctx.input_shape = input_.shape
         ctx.use_bias = bias is not None
         ctx.process_group = process_group
         ctx.async_grad_reduce_scatter = async_grad_reduce_scatter
@@ -556,23 +556,24 @@ class _LinearWithGatherForwardReduceScatterBackward(torch.autograd.Function):
                 process_group=process_group,
                 gather_dim=dim,
             )
-            ctx.gathered_input = input_dict["input"]
+            input_parallel = input_dict["input"]
 
             if bias is not None:
                 output += bias
         else:
             input_parallel = _gather(input_, dim, process_group)
-            ctx.gathered_input = input_parallel
             if bias is not None:
                 output = F.linear(input_parallel, weight, bias)
             else:
                 output = F.linear(input_parallel, weight)
 
+        # Let activation checkpointing release the full gathered sequence between blocks.
+        ctx.save_for_backward(input_parallel, weight, bias)
         return output
 
     @staticmethod
     def backward(ctx, grad_output):
-        input_, weight, bias = ctx.saved_tensors
+        input_parallel, weight, bias = ctx.saved_tensors
         use_bias = ctx.use_bias
         dim = ctx.dim
         process_group = ctx.process_group
@@ -581,8 +582,6 @@ class _LinearWithGatherForwardReduceScatterBackward(torch.autograd.Function):
         # In order to be hooked into Gemini's '__torch_function__', adding a view operation to weight and bias. Used in FusedLayerNorm
         if use_bias:
             bias = bias.view(bias.shape)
-
-        input_parallel = ctx.gathered_input
 
         total_input = input_parallel
         grad_input = grad_output.matmul(weight)
@@ -597,7 +596,7 @@ class _LinearWithGatherForwardReduceScatterBackward(torch.autograd.Function):
             input_list = [
                 item.contiguous() for item in torch.chunk(grad_input, dist.get_world_size(process_group), dim=dim)
             ]
-            output = torch.empty(input_.shape, dtype=input_parallel.dtype, device=input_parallel.device).contiguous()
+            output = torch.empty(ctx.input_shape, dtype=input_parallel.dtype, device=input_parallel.device).contiguous()
             handle = dist.reduce_scatter(output, input_list, group=process_group, async_op=True)
             # Rely on CUDA_DEVICE_MAX_CONNECTIONS=1 to have
             # all-reduce scheduled first and have GPU resources allocated, CUDA_DEVICE_MAX_CONNECTIONS=1 is set in shardformer.py

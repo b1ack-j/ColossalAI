@@ -1,6 +1,6 @@
 # MiniMax-H3 text-to-audio-video training
 
-This example trains both velocity heads of the Diffusers FL2VA backbone using cached video, stereo audio and caption features. It supports data parallelism with TP=PP=1. The native transformer owns the joint sequence layout, RoPE, text refiner and output heads. ShardFormer applies `MiniMaxH3Policy` before FSDP wraps the model. Omitting `--backend` keeps the native Diffusers processor. Passing `--backend fa3` selects ColoAttention for the main blocks' joint attention and requires a compatible GPU and an installed FA3 build.
+This example trains both velocity heads of the Diffusers FL2VA backbone using cached video, stereo audio and caption features. By default, FSDP shards the model across all ranks. You can also split the joint blocks with tensor parallelism (TP) and sequence parallelism (SP). The native transformer owns the joint sequence layout, RoPE, text refiner and output heads. ShardFormer applies `MiniMaxH3Policy` before FSDP wraps the model. Omitting `--backend` keeps the native Diffusers processor unless SP is enabled, in which case ColoAttention uses SDPA to exclude padded rows. Passing `--backend fa3` requires a compatible GPU and an installed FA3 build.
 
 ## Prepare a sample
 
@@ -26,7 +26,7 @@ torchrun --nproc-per-node=2 -m examples.images.minimax_h3.train \
     --resume step3 --steps 5 --out step5 --export
 ```
 
-`--tiny` randomly initializes a reduced backbone with the checkpoint's input and output dimensions. Without it, rank zero loads the pretrained transformer in FP32 on the host. Other ranks start on the meta device. Booster wraps each main block separately with FSDP. The text projection, refiner, main blocks and final modulation compute in BF16. Positions, timestep features, audio and video projections, targets, loss and optimizer states retain FP32 precision. The model uses activation checkpointing.
+`--tiny` randomly initializes a reduced backbone with the checkpoint's input and output dimensions. Without it, the first data replica (one process per TP rank) loads the pretrained transformer in FP32 on the host. Other ranks start on the meta device. Booster wraps each main block separately with FSDP. The text projection, refiner, main blocks and final modulation compute in BF16. Positions, timestep features, audio and video projections, targets, loss and optimizer states retain FP32 precision. The model uses activation checkpointing.
 
 For a full-weight smoke test on a host with ample RAM, run the following command. The 33.1B model needs about 494 GiB for FP32 parameters, gradients and AdamW moments together, before temporary buffers. `--cpu-offload` moves the shards and optimizer step to host memory. Use at least two GPUs for sharding. One process uses `NO_SHARD`. Omit `--cpu-offload` when the shards fit on the GPUs.
 
@@ -35,9 +35,20 @@ torchrun --nproc-per-node=2 -m examples.images.minimax_h3.train \
     --model "$H3/transformer" --samples clip.safetensors --backend fa3 --cpu-offload --steps 1
 ```
 
-`--out` saves a sharded PyTorch distributed checkpoint (model, AdamW and StepLR). Omitting it runs without saving. `--export` additionally gathers the weights on rank zero for `MiniMaxH3Transformer3DModel.from_pretrained("step5")`. Keep the model, sample order, seed, world size, backend and sampling options fixed when resuming. The global step and rank determine the next sample and noise. Use `--deterministic` on both runs for exact replay.
+`--out` saves a sharded PyTorch distributed checkpoint (model, AdamW and StepLR). Omitting it runs without saving. `--export` additionally gathers the weights on rank zero for `MiniMaxH3Transformer3DModel.from_pretrained("step5")`. Keep the model, sample order, seed, world size, TP size, SP setting, backend and sampling options fixed when resuming. The global step and data replica determine the next sample and noise. Use `--backend sdpa --deterministic` for repeatable replay. External attention kernels may have separate determinism controls.
 
 The example defines a training baseline. Each packed layout has one independent time per modality, uniform on [0, 1] by default. To experiment with shifted logit-normal sampling, pass `--logit-normal --video-shift 3 --audio-shift 1`. Each time is `sigmoid(z - log(shift))` with an independent standard normal draw. These are training options, separate from inference scheduling. Both modes use `x_t = t * clean + (1-t) * noise` and predict `clean - noise`. The loss averages each modality's squared error separately and weights the two means equally.
+
+## Tensor and sequence parallelism
+
+```bash
+torchrun --nproc-per-node=8 -m examples.images.minimax_h3.train \
+    --model "$H3/transformer" --samples clip.safetensors --backend fa3 --steps 2 --tp-size 2 --sp
+```
+
+Each pair of adjacent ranks shares one sample and splits the attention heads, SwiGLU projections and AdaLN projection. FSDP shards each TP slice across four data replicas. This gives four samples per step on eight GPUs. Compare runs at the same global batch size. The first pair loads two copies of the pretrained model into host memory before sharding.
+
+Omit `--sp` for TP alone. SP uses the same pair to split residual activations by sequence between the first and last joint blocks. Each local attention head still sees all valid tokens. Training checkpoints store one directory per TP slice under `training/`. Resume from a complete checkpoint with both slices saved at the same step. Diffusers export requires TP size one.
 
 ## Verify
 

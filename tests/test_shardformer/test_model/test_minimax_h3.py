@@ -3,6 +3,7 @@ from importlib.util import find_spec
 
 import pytest
 import torch
+import torch.distributed as dist
 
 if find_spec("diffusers.models.transformers.transformer_minimax_h3") is None:
     if os.getenv("COLOSSALAI_TEST_ATTENTION_BACKEND") in ("fa3", "all"):
@@ -16,14 +17,25 @@ from colossalai.booster import Booster
 from colossalai.interface import OptimizerWrapper
 from colossalai.lazy import LazyInitContext
 from colossalai.nn.optimizer import HybridAdam
+from colossalai.shardformer import ShardConfig, ShardFormer
+from colossalai.shardformer.modeling.minimax_h3 import MiniMaxH3TrainingModel
 from colossalai.shardformer.policies.auto_policy import get_autopolicy
 from colossalai.shardformer.policies.minimax_h3 import H3AttentionProcessor, MiniMaxH3Policy
 from colossalai.testing import spawn
-from examples.images.minimax_h3.train import apply_policy, build_model, fsdp_plugin
+from examples.images.minimax_h3.train import apply_policy, build_model, fsdp_plugin, sync_tp_replicas
 from examples.images.minimax_h3.training import training_batch
-from tests.kit.model_zoo.diffusers.minimax_h3 import benchmark_batch, packed_tokens, reference, tiny_batch, tiny_model
+from tests.kit.model_zoo.diffusers.minimax_h3 import (
+    TINY,
+    H3Reference,
+    benchmark_batch,
+    packed_tokens,
+    reference,
+    tiny_batch,
+    tiny_model,
+    use_fa3,
+)
 from tests.kit.numerics.acceptance import CONFIGS
-from tests.kit.numerics.scenarios._distributed import worker_process_group
+from tests.kit.numerics.scenarios._distributed import worker, worker_process_group
 
 
 @pytest.mark.parametrize("logit_normal", [False, True])
@@ -128,6 +140,80 @@ def test_gpu_h3_fa3_forward_backward():
         expect_calls=[(flash_attn_interface, "flash_attn_func")],
     )
     report.assert_pass()
+
+
+def _tp2_gradient(name, grad, rank):
+    if not name.startswith("transformer_blocks."):
+        return grad
+    if name.endswith("ff.net.0.proj.weight"):
+        # Each shard needs the matching halves of the SwiGLU value and gate.
+        return torch.cat([part.chunk(2)[rank] for part in grad.chunk(2)])
+    if name.endswith(("attn.to_out.0.weight", "ff.net.2.weight")):
+        return grad.chunk(2, dim=1)[rank]
+    if name.endswith(("attn.to_q.weight", "attn.to_k.weight", "attn.to_v.weight")) or ".adaln_proj.linear." in name:
+        return grad.chunk(2)[rank]
+    return grad
+
+
+@worker
+def _check_tp2(rank, world_size, port, sp):
+    torch.manual_seed(41)
+    if sp:
+        with pytest.raises(ValueError, match="split_gather"):
+            invalid = ShardConfig(enable_sequence_parallelism=True, sequence_parallelism_mode="ring")
+            ShardFormer(invalid).optimize(tiny_model(), MiniMaxH3Policy())
+        configured = apply_policy(use_fa3(tiny_model().cuda()), tp_group=dist.group.WORLD, sp=True)
+        assert configured.transformer_blocks[0].attn.processor.backend == "fa3"
+    config = dict(TINY, num_layers=2)
+    model, native = MiniMaxH3TrainingModel(**config).cuda(), H3Reference(**config).cuda()
+    native.load_state_dict(model.state_dict())
+    model = apply_policy(model, tp_group=dist.group.WORLD, sp=sp)
+    processor = model.transformer_blocks[0].attn.processor
+    if sp:
+        assert isinstance(processor, H3AttentionProcessor) and processor.backend == "sdpa"
+    else:
+        assert isinstance(processor, MiniMaxH3AttnProcessor)
+    model.enable_gradient_checkpointing()
+    lengths = []
+    for block in model.transformer_blocks:
+        block.norm1.register_forward_pre_hook(lambda _, args: lengths.append(args[0].size(1)))
+
+    # Eight video and six audio tokens, plus either three or four text tokens.
+    for text_len in (3, 4):
+        torch.manual_seed(41)
+        batch = training_batch(
+            torch.randn(1, 4, 2, 4, 4), torch.randn(1, 2, 3, 8), torch.randn(1, text_len, 12), (1, 2, 2)
+        )
+        inputs = {k: v.cuda() for k, v in batch.items()}
+        model.zero_grad(set_to_none=True)
+        native.zero_grad(set_to_none=True)
+        lengths.clear()
+        actual, expected = model(**inputs), native(**inputs)
+        seq_len = packed_tokens(batch)
+        assert lengths == [(seq_len + 1) // 2 if sp else seq_len] * 2
+        torch.testing.assert_close(actual, expected)
+        actual["loss"].backward()
+        expected["loss"].backward()
+        for name, parameter in native.named_parameters():
+            grad = model.get_parameter(name).grad
+            assert parameter.grad is not None and grad is not None, name
+            target = _tp2_gradient(name, parameter.grad, rank)
+            torch.testing.assert_close(grad, target, msg=lambda msg: f"{name}: {msg}")
+
+    # Simulate drift in a replicated gradient. A TP shard must never be averaged with another shard.
+    replica = model.norm_out.linear.weight.grad
+    shard = model.transformer_blocks[0].attn.to_q.weight.grad
+    replica.fill_(rank)
+    shard.fill_(rank)
+    sync_tp_replicas(model, dist.group.WORLD)
+    assert (replica == 0.5).all() and (shard == rank).all()
+
+
+@pytest.mark.parametrize("sp", [False, True], ids=["tp2", "tp2_sp2"])
+def test_h3_tensor_parallel(sp):
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    spawn(_check_tp2, 2, sp=sp)
 
 
 def _check_fsdp_precision():
